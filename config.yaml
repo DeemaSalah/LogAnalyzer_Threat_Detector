@@ -1,0 +1,127 @@
+# =============================================================================
+# log_sentinel configuration
+# Externalizes every regex, threshold, and whitelist so the engine never needs
+# code changes to tune detection. Edit this file to add new payload patterns,
+# scanner signatures, sensitive paths, or tighten/loosen time windows.
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Timestamp formats tried in order when parsing the [timestamp] field.
+# The first format that successfully parses the text wins.
+# Add new formats here to support additional log generators — no code changes
+# needed. Use Python strptime() directives. Timezone-aware formats (those with
+# %z) are preferred because they allow accurate cross-timezone correlation;
+# formats without %z parse fine but timestamps will be treated as naive/local.
+# ---------------------------------------------------------------------------
+timestamp_formats:
+  - "%d/%b/%Y:%H:%M:%S %z"   # Apache / Nginx combined & common  (e.g. 21/Jun/2026:10:00:02 +0000)
+  - "%b %d %Y, %H:%M:%S"     # Custom generator format           (e.g. Jun 26 2026, 02:28:36)
+
+# ---------------------------------------------------------------------------
+# Payload-based detections — checked against the URL-decoded path + query
+# string of every request. All patterns are matched case-insensitively.
+# ---------------------------------------------------------------------------
+detection:
+
+  lfi_traversal:
+    description: "Directory Traversal / Local File Inclusion"
+    owasp_tag: "A01:2021 - Broken Access Control"
+    severity: high
+    patterns:
+      - '\.\./\.\./'
+      - '\.\.\\\.\.\\'
+      - '/etc/passwd'
+      - '/etc/shadow'
+      - 'boot\.ini'
+      - 'win\.ini'
+      - '\.\.%2f'
+      - 'php://filter'
+      - 'php://input'
+
+  sql_injection:
+    description: "SQL Injection"
+    owasp_tag: "A03:2021 - Injection"
+    severity: high
+    patterns:
+      - "'\\s*or\\s*'?1'?\\s*=\\s*'?1"
+      - "--\\s"
+      - "'--"
+      - 'union(\s|%20|\+)+select'
+      - "or\\s+1\\s*=\\s*1"
+      - 'sleep\(\s*\d+\s*\)'
+      - 'benchmark\(\s*\d+'
+      - 'information_schema'
+
+  xss:
+    description: "Cross-Site Scripting (XSS)"
+    owasp_tag: "A03:2021 - Injection (XSS)"
+    severity: high
+    patterns:
+      - '<script'
+      - 'onload\s*='
+      - 'onerror\s*='
+      - 'onmouseover\s*='
+      - 'javascript:'
+      - '<img[^>]+src'
+      - 'document\.cookie'
+
+# ---------------------------------------------------------------------------
+# Directory / bot brute-forcing — sliding-window 404 spike detector
+# ---------------------------------------------------------------------------
+bruteforce:
+  window_seconds: 60        # sliding window for counting 404s per IP
+  threshold_404: 10         # 404s within window before a spike is flagged
+  sensitive_dirs:           # substrings checked against the request path
+    - /admin
+    - /.env
+    - /config
+    - /wp-login
+    - /wp-admin
+    - /phpmyadmin
+    - /.git
+    - /backup
+    - /.ssh
+    - /server-status
+
+# ---------------------------------------------------------------------------
+# Credential stuffing / brute-force success ("Danger Zone")
+# N x 401 in window, immediately followed by a 200 from the same IP
+# ---------------------------------------------------------------------------
+credential_stuffing:
+  window_seconds: 300       # sliding window for counting 401s per IP
+  threshold_401: 20         # consecutive failures before the IP is "armed"
+
+# ---------------------------------------------------------------------------
+# User-Agent classification — substrings matched case-insensitively
+# ---------------------------------------------------------------------------
+user_agent_classification:
+  scanners:
+    - sqlmap
+    - nikto
+    - nmap
+    - dirbuster
+    - gobuster
+    - wpscan
+    - acunetix
+    - nessus
+    - burpsuite
+    - hydra
+    - nuclei
+    - masscan
+    - python-requests
+    - curl
+    - libwww-perl
+    - zgrab
+
+# ---------------------------------------------------------------------------
+# IPs that should never be flagged (internal health checks, monitoring, etc.)
+# ---------------------------------------------------------------------------
+whitelist_ips:
+  - 127.0.0.1
+  - 10.0.0.1
+
+# ---------------------------------------------------------------------------
+# Mitigation command template. {ip} is substituted at report-generation time.
+# ---------------------------------------------------------------------------
+mitigation:
+  command_template: "sudo ufw deny from {ip} to any"

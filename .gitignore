@@ -1,0 +1,4 @@
+output/
+*.txt
+web_activity.log
+__pycache__/
