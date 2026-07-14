@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """
+log_analyzer.py
+================
 A memory-conscious, streaming access-log analyzer that flags classic web
 pentest artifacts (LFI/traversal, SQLi, XSS, directory brute-forcing, and
 credential-stuffing success) and emits three deliverables:
@@ -22,9 +24,9 @@ Design notes
 
 Usage
 -----
-    python3 log_analyzer.py --log access.log --config config.yaml
-    python3 log_analyzer.py --log access.log --follow      # tail -f style
-    cat access.log | python3 log_analyzer.py --log -       # stdin
+    python3 log_analyzer.py --log ANYLOGFILE.log --config config.yaml
+    python3 log_analyzer.py --log ANYLOGFILE.log --follow      # tail -f style
+    cat ANYLOGFILE.log | python3 log_analyzer.py --log -       # stdin
 """
 
 from __future__ import annotations
@@ -59,13 +61,14 @@ log = logging.getLogger("log_sentinel")
 
 # Log line parsing
 
-# Matches Apache/Nginx "common" and "combined" log formats. The request line
-# is captured as one raw block (not \S+) because malicious or malformed
-# requests routinely contain literal, unencoded spaces -- e.g. a raw
-# "' OR 1=1 --" payload or a malformed client request line. Splitting it
-# strictly on whitespace would silently truncate the very payloads we're
-# trying to catch. The trailing referer/UA group is optional so the same
-# regex parses both "common" and "combined" formats.
+#Matches Apache/Nginx "common" and "combined" log formats. The request line
+#is captured as one raw block (not \S+) because malicious or malformed
+#requests routinely contain literal, unencoded spaces -- e.g. a raw
+#"' OR 1=1 --" payload or a malformed client request line. Splitting it
+#strictly on whitespace would silently truncate the very payloads we're
+#trying to catch. The trailing referer/UA group is optional so the same
+#regex parses both "common" and "combined" formats.
+
 ACCESS_LOG_PATTERN = re.compile(
     r'(?P<ip>\S+)\s+\S+\s+\S+\s+\[(?P<timestamp>[^\]]+)\]\s+'
     r'"(?P<request_line>[^"]*)"\s+'
@@ -81,7 +84,18 @@ REQUEST_LINE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-TIMESTAMP_FORMAT = "%d/%b/%Y:%H:%M:%S %z"
+def parse_timestamp(text: str, formats: list[str]) -> datetime:
+    """Try each format from config.yaml in order, return the first that parses.
+    Raises ValueError (with all attempted formats listed) if none match, so
+    the caller's existing exception handler logs and skips the line cleanly."""
+    for fmt in formats:
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    raise ValueError(
+        f"timestamp {text!r} did not match any configured format: {formats}"
+    )
 
 
 def parse_request_line(request_line: str) -> tuple[str, str, str]:
@@ -149,7 +163,7 @@ def _decode(text: str) -> str:
         return text
 
 
-def parse_log_line(line: str, line_number: int) -> LogEntry | None:
+def parse_log_line(line: str, line_number: int, ts_formats: list[str]) -> LogEntry | None:
     """Parse one raw line into a LogEntry, or return None if it doesn't
     match the expected format. Real-world logs are messy, so this never
     raises for malformed input -- callers wrap it for safety regardless."""
@@ -158,7 +172,7 @@ def parse_log_line(line: str, line_number: int) -> LogEntry | None:
         return None
 
     fields = match.groupdict()
-    timestamp = datetime.strptime(fields["timestamp"], TIMESTAMP_FORMAT)
+    timestamp = parse_timestamp(fields["timestamp"], ts_formats)
     status = int(fields["status"])
     method, raw_path, protocol = parse_request_line(fields["request_line"])
 
@@ -178,14 +192,14 @@ def parse_log_line(line: str, line_number: int) -> LogEntry | None:
     )
 
 
-def parse_entries(lines):
+def parse_entries(lines, ts_formats: list[str]):
     """Wrap parse_log_line with exception handling so a single malformed,
     truncated, or encoding-broken line is logged and skipped, never fatal."""
     for line_number, line in enumerate(lines, start=1):
         if not line.strip():
             continue
         try:
-            entry = parse_log_line(line, line_number)
+            entry = parse_log_line(line, line_number, ts_formats)
         except Exception as exc:  # noqa: BLE001 - intentionally broad: never crash on bad input
             log.warning("Line %d: failed to parse (%s) -- skipping. Raw: %.120s",
                         line_number, exc, line)
@@ -197,15 +211,11 @@ def parse_entries(lines):
         yield entry
 
 
-# =============================================================================
 # Config loading
-# =============================================================================
-
 def load_config(path: str) -> dict:
     with open(path, "r") as fh:
         cfg = yaml.safe_load(fh)
 
-    # Pre-compile every payload regex once, case-insensitively.
     for _category, rule in cfg["detection"].items():
         rule["compiled"] = [re.compile(p, re.IGNORECASE) for p in rule["patterns"]]
 
@@ -229,10 +239,7 @@ def classify_user_agent(user_agent: str, scanner_signatures: list[str]) -> str:
     return "other/unclassified"
 
 
-# =============================================================================
 # Detection engine
-# =============================================================================
-
 class ThreatDetector:
     """
     Stateful detector. Holds only bounded, time-windowed state per IP
@@ -255,7 +262,6 @@ class ThreatDetector:
         self.cs_window = timedelta(seconds=cs["window_seconds"])
         self.cs_threshold = cs["threshold_401"]
 
-        # Sliding-window state, all bounded by collections.deque
         self._404_window: dict[str, deque] = defaultdict(deque)        # ip -> deque[(ts, path)]
         self._401_window: dict[str, deque] = defaultdict(deque)        # ip -> deque[ts]
         self._cred_stuff_armed: dict[str, datetime] = {}               # ip -> ts when armed
@@ -265,7 +271,6 @@ class ThreatDetector:
         self.alerts: list[dict] = []
         self.stats = defaultdict(int)
 
-    # -- public entry point ---------------------------------------------
 
     def process(self, entry: LogEntry) -> None:
         self.stats["total_requests"] += 1
@@ -278,7 +283,7 @@ class ThreatDetector:
         self._check_directory_bruteforce(entry)
         self._check_credential_stuffing(entry)
 
-    # -- individual rules --------------------------------------------------
+    #individual rules
 
     def _check_payload_attacks(self, entry: LogEntry) -> None:
         haystack = entry.decoded_path
@@ -328,7 +333,6 @@ class ThreatDetector:
         if not sensitive_hits:
             return
 
-        # De-dupe: only one alert per IP per window, not one per request.
         last = self._last_dirbrute_alert.get(entry.ip)
         if last and entry.timestamp - last <= self.bf_window:
             return
@@ -374,10 +378,7 @@ class ThreatDetector:
                         ),
                     },
                 )
-                # Reset so we don't re-fire on every subsequent 200 from this IP.
                 del self._cred_stuff_armed[entry.ip]
-
-    # -- helpers ------------------------------------------------------------
 
     def _touches_sensitive_dir(self, path: str) -> bool:
         path_lower = path.lower()
@@ -410,10 +411,7 @@ class ThreatDetector:
             self.on_alert(alert)
 
 
-# =============================================================================
 # Report generation
-# =============================================================================
-
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
 
@@ -514,10 +512,7 @@ def write_mitigation_script(alerts: list[dict], whitelist: set, path: str) -> No
     os.chmod(path, 0o755)
 
 
-# =============================================================================
-# CLI
-# =============================================================================
-
+# cli
 def main():
     parser = argparse.ArgumentParser(description="Stream and analyze a web server access log for attack signatures.")
     parser.add_argument("--log", default="sample_access.log", help="Path to access log, or '-' for stdin.")
@@ -538,7 +533,7 @@ def main():
 
     log.info("Starting analysis of %s (follow=%s)", args.log, args.follow)
     try:
-        for entry in parse_entries(stream_log_lines(args.log, follow=args.follow)):
+        for entry in parse_entries(stream_log_lines(args.log, follow=args.follow), config["timestamp_formats"]):
             detector.process(entry)
     except KeyboardInterrupt:
         log.info("Interrupted by user -- writing final reports before exit.")
